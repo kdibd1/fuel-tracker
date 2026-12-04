@@ -1,15 +1,15 @@
 {
-  "checked_utc": "2026-12-03T18:13:17.023966+00:00",
+  "checked_utc": "2026-12-04T09:42:41.787775+00:00",
   "fuels": {
     "U91": {
       "available": true,
-      "price_cents": 194.9,
-      "api_time_utc": "2026-12-02T10:43:18.363"
+      "price_cents": 193.9,
+      "api_time_utc": "2026-12-04T06:00:05.463"
     },
     "Diesel": {
       "available": true,
       "price_cents": 234.9,
-      "api_time_utc": "2026-12-02T10:43:18.363"
+      "api_time_utc": "2026-12-04T06:00:05.463"
     }
   }
 }
