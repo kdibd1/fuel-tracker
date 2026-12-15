@@ -96,7 +96,7 @@
         <div><span>Distance tracked</span><strong id="fleetDistance">0 km</strong></div>
       </div>
       <div id="fleetComparison" class="fleet-comparison"></div>
-      <p class="muted fleet-note">Fuel costs only, based on recorded fills. Rates use total fuel and distance, not an average of tank rates. Odometers use the highest reading recorded in fills or services.</p>
+      <p class="muted fleet-note">Fuel costs only, based on recorded fills. Rates use completed full-to-full cycles; spend and litres include every fill. Odometers use the highest reading recorded in fills or services.</p>
     </section>
 
     <p class="muted">
@@ -185,11 +185,20 @@
     <!-- ADD FILL -->
     <section class="card">
 
-      <h2>Add a fill</h2>
+      <h2 id="fillTitle">Add a fill</h2>
 
       <form id="fillForm">
 
         <div class="form-grid">
+
+          <label class="wide">
+            Fill type
+            <select id="fillType" aria-describedby="fillTypeHint">
+              <option value="full">Full Tank</option>
+              <option value="partial">Partial Fill</option>
+            </select>
+            <small id="fillTypeHint">Choose Full Tank only if you filled the tank to full.</small>
+          </label>
 
           <label>
             Fill date
@@ -214,6 +223,7 @@
 
           <label>
             Distance since last fill (km)
+            <small>Count from the previous fill, even if it was partial.</small>
 
             <input
               id="distance"
@@ -254,8 +264,10 @@
         <div
           id="result"
           class="result"
+          aria-live="polite"
         >
 
+          <p id="fillPreviewNote" class="muted hidden"></p>
           <div class="metrics">
 
             <div>
@@ -280,13 +292,14 @@
 
         <div class="actions">
 
-          <button class="primary">
+          <button class="primary" id="saveFill">
             Save fill
           </button>
 
           <button
             class="secondary"
             type="reset"
+            id="resetFill"
           >
             Reset
           </button>
@@ -318,7 +331,7 @@
           <div><span>Fuel cost</span><strong id="periodFuelRate">—</strong></div>
         </div>
       </div>
-      <p class="muted fleet-note">Based on fill dates and recorded distance. Fuel only; servicing, insurance and other costs are not included.</p>
+      <p class="muted fleet-note">Purchases are counted by fill date. Economy and fuel cost rates include whole cycles ending in the selected period. Fuel only; servicing and other costs are not included.</p>
     </section>
 
     <!-- PERFORMANCE -->
@@ -335,7 +348,7 @@
 
         <div class="feature">
           <strong id="rolling">—</strong>
-          <span>latest 3-fill average</span>
+          <span>latest 3-cycle average</span>
         </div>
 
         <div>
@@ -637,6 +650,7 @@
 
 
 <script src="config.js"></script>
+<script src="fill-cycles.js"></script>
 <script src="app.js"></script>
 <script src="charts.js"></script>
 <script src="fuel-prices.js"></script>

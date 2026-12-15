@@ -20,6 +20,7 @@
 const FT = window.FuelTracker = window.FuelTracker || {};
 
 const $ = id => document.getElementById(id);
+const { buildCycles, fillType, newestFirst, purchaseCost, totals } = window.FuelFillCycles;
 
 const CFG =
   window.FUEL_TRACKER_CONFIG || {};
@@ -329,7 +330,8 @@ async function mutate(op) {
   }
 
   try {
-    await send(op);
+    queue(op);
+    await flush();
 
     status(
       'Synced',
@@ -337,8 +339,6 @@ async function mutate(op) {
     );
 
   } catch (e) {
-    queue(op);
-
     status(
       'Saved offline',
       'offline'
@@ -346,38 +346,21 @@ async function mutate(op) {
   }
 }
 
-async function flush() {
-  const q =
-    parse(
-      localStorage.getItem(OPS),
-      []
-    );
-
-  if (!q.length) {
-    return;
+let flushInFlight;
+function flush() {
+  if (!flushInFlight) {
+    flushInFlight = (async () => {
+      let q = parse(localStorage.getItem(OPS), []);
+      while (q.length) {
+        await send(q[0]);
+        // Keep anything added while this request was in flight.
+        q = parse(localStorage.getItem(OPS), []).slice(1);
+        if (q.length) localStorage.setItem(OPS, JSON.stringify(q));
+        else localStorage.removeItem(OPS);
+      }
+    })().finally(() => { flushInFlight = null; });
   }
-
-  for (
-    let i = 0;
-    i < q.length;
-    i++
-  ) {
-    try {
-      await send(q[i]);
-
-    } catch {
-      localStorage.setItem(
-        OPS,
-        JSON.stringify(
-          q.slice(i)
-        )
-      );
-
-      throw Error('pending');
-    }
-  }
-
-  localStorage.removeItem(OPS);
+  return flushInFlight;
 }
 
 
@@ -418,8 +401,8 @@ async function sync() {
 
         api(
           `/fill_ups?workspace=eq.${ws}` +
-          `&select=id,vehicle_id,fill_date,distance_km,litres,price_per_litre,odometer_km` +
-          `&order=fill_date.desc,created_at.desc`
+          `&select=id,vehicle_id,fill_date,distance_km,litres,price_per_litre,odometer_km,fill_type,created_at` +
+          `&order=fill_date.desc,created_at.desc,id.desc`
         ),
 
         api(
@@ -473,6 +456,9 @@ async function sync() {
 
               date:
                 f.fill_date,
+
+              fillType: f.fill_type,
+              createdAt: new Date(f.created_at).toISOString(),
 
               distance:
                 +f.distance_km,
@@ -531,7 +517,8 @@ async function sync() {
     }
 
     cache();
-    picker();
+    if (active()) render();
+    else picker();
 
     status(
       'Synced',
@@ -591,7 +578,7 @@ async function uploadVehicle(v) {
 
       body:
         fills(v).map(
-          f => ({
+          (f, index) => ({
             id:
               f.id,
 
@@ -612,6 +599,9 @@ async function uploadVehicle(v) {
 
             price_per_litre:
               f.price,
+
+            fill_type: fillType(f),
+            created_at: f.createdAt || new Date(946684800000 - index).toISOString(),
 
             odometer_km:
               f.odometer
@@ -668,28 +658,17 @@ async function uploadVehicle(v) {
 -------------------- */
 
 
-/* Aggregate recorded fills. Rates use totals, so short fills are not overweighted. */
-function vehicleOverview(v, entries = fills(v)) {
-  const valid = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
-  const result = { litres: 0, distance: 0, spend: 0, rateDistance: 0, rateSpend: 0, useDistance: 0, useLitres: 0, odometer: null, count: entries.length };
-  entries.forEach(f => {
-    const litres = valid(f.litres) && +f.litres > 0 ? +f.litres : null;
-    const distance = valid(f.distance) && +f.distance > 0 ? +f.distance : null;
-    const price = valid(f.price) && +f.price >= 0 ? +f.price : null;
-    if (litres !== null) result.litres += litres;
-    if (distance !== null) result.distance += distance;
-    if (litres !== null && price !== null) result.spend += litres * price;
-    if (litres !== null && distance !== null) {
-      result.useLitres += litres; result.useDistance += distance;
-      if (price !== null) { result.rateSpend += litres * price; result.rateDistance += distance; }
+/* Rates use whole cycles; purchase totals use only the requested fills. */
+function vehicleOverview(v, include = () => true) {
+  const all = fills(v);
+  const { cycles } = buildCycles(all);
+  const result = totals(all.filter(include), cycles.filter(cycle => include(cycle.end)));
+  for (const entry of [...all, ...services(v)]) {
+    if (entry.odometer != null && entry.odometer !== '' && Number.isFinite(+entry.odometer) && +entry.odometer >= 0) {
+      result.odometer = Math.max(result.odometer ?? 0, +entry.odometer);
     }
-  });
-  [...fills(v), ...services(v)].forEach(entry => {
-    if (valid(entry.odometer) && +entry.odometer >= 0) result.odometer = Math.max(result.odometer ?? 0, +entry.odometer);
-  });
-  result.use = result.useDistance > 0 ? result.useLitres / result.useDistance * 100 : null;
-  result.rate = result.rateDistance > 0 ? result.rateSpend / result.rateDistance * 100 : null;
-  return result;
+  }
+  return { odometer: null, ...result };
 }
 
 function vehicleOverviewMarkup(v) {
@@ -701,12 +680,12 @@ function renderFleetOverview() {
   const records = data.vehicles.map(v => ({ vehicle: v, ...vehicleOverview(v) }));
   const total = records.reduce((sum, r) => ({litres: sum.litres + r.litres, distance: sum.distance + r.distance, spend: sum.spend + r.spend, count: sum.count + r.count}), {litres:0,distance:0,spend:0,count:0});
   $('fleetSpend').textContent = money.format(total.spend);
-  $('fleetLitres').textContent = num(total.litres, 1) + ' L';
+  $('fleetLitres').textContent = num(total.litres, 2) + ' L';
   $('fleetDistance').textContent = num(total.distance, 1) + ' km';
   $('fleetCoverage').textContent = records.length + ' vehicle' + (records.length === 1 ? '' : 's') + ' · ' + total.count + ' recorded fill' + (total.count === 1 ? '' : 's') + ' · all time';
   const ranked = records.filter(r => r.rate !== null);
   if (ranked.length < 2) {
-    $('fleetComparison').innerHTML = '<p class="muted">Record fills with distance, litres and price for at least two vehicles to compare fuel costs.</p>';
+    $('fleetComparison').innerHTML = '<p class="muted">Complete fuel cycles for at least two vehicles to compare fuel costs.</p>';
     return;
   }
   // Compare to the displayed cent precision, and show every tied vehicle.
@@ -1080,252 +1059,131 @@ $('deleteVehicle').onclick =
    FILL FORM
 -------------------- */
 
-const form =
-  $('fillForm');
+const form = $('fillForm');
+let editingFillId = null;
 
-function vals() {
-  const d =
-    +$('distance').value;
-
-  const l =
-    +$('litres').value;
-
-  const p =
-    +$('price').value;
-
-  const o =
-    $('odo').value === ''
-      ? null
-      : +$('odo').value;
-
+function draftFill(previous) {
   return {
-    d,
-    l,
-    p,
-    o,
-
-    ok:
-      d > 0 &&
-      l > 0 &&
-      p > 0
+    id: previous?.id || '',
+    date: $('date').value,
+    distance: $('distance').valueAsNumber,
+    litres: $('litres').valueAsNumber,
+    price: $('price').valueAsNumber,
+    odometer: $('odo').value === '' ? null : $('odo').valueAsNumber,
+    fillType: previous && fillType(previous) === null && $('fillType').value === 'full'
+      ? null : $('fillType').value,
+    createdAt: previous ? previous.createdAt : new Date().toISOString()
   };
 }
 
 function preview() {
-  const x = vals();
+  const fs = fills(active());
+  const x = draftFill(fs.find(f => f.id === editingFillId));
+  const ok = form.checkValidity();
+  $('result').classList.toggle('show', ok);
+  if (!ok) return;
 
-  $('result')
-    .classList
-    .toggle(
-      'show',
-      x.ok
-    );
-
-  if (x.ok) {
-    $('rUse').textContent =
-      num(
-        x.l /
-        x.d *
-        100,
-        2
-      );
-
-    $('rRate').textContent =
-      money.format(
-        x.l *
-        x.p /
-        x.d *
-        100
-      );
-
-    $('rCost').textContent =
-      money.format(
-        x.l * x.p
-      );
-  }
+  const { cycles } = buildCycles(editingFillId
+    ? fs.map(f => f.id === editingFillId ? x : f)
+    : [x, ...fs]);
+  const cycle = cycles.find(c => c.end === x);
+  const note = fillType(x) === 'partial'
+    ? 'Partial fill: counts towards spend and litres, not a rate on its own.'
+    : !cycle ? 'No completed cycle here. A full tank starts the next measured cycle.' : '';
+  $('fillPreviewNote').textContent = note;
+  $('fillPreviewNote').classList.toggle('hidden', !note);
+  $('rUse').textContent = cycle ? num(cycle.use, 2) : '—';
+  $('rRate').textContent = cycle?.rate != null ? money.format(cycle.rate) : '—';
+  $('rCost').textContent = money.format(purchaseCost(x.litres, x.price));
 }
 
-[
-  'distance',
-  'litres',
-  'price'
-].forEach(
-  id =>
-    $(id).oninput =
-      preview
-);
+form.addEventListener('input', preview);
+$('fillType').addEventListener('change', preview);
 
+function setFillMode(id) {
+  editingFillId = id;
+  $('fillTitle').textContent = id ? 'Edit fill' : 'Add a fill';
+  $('saveFill').textContent = id ? 'Save changes' : 'Save fill';
+  $('resetFill').textContent = id ? 'Cancel edit' : 'Reset';
+}
 
-/* --------------------
-   RESET FILL FORM
--------------------- */
+function resetFields() {
+  setFillMode(null);
+  $('date').value = today();
+  $('result').classList.remove('show');
+}
 
 function reset() {
   form.reset();
-
-  $('date').value =
-    today();
-
-  $('result')
-    .classList
-    .remove('show');
+  resetFields();
 }
 
-/*
- * IMPORTANT:
- *
- * Do NOT call reset() from
- * form.onreset.
- *
- * That caused the original
- * infinite reset loop where
- * entered numbers disappeared.
- */
-form.onreset =
-  () =>
-    setTimeout(
-      () => {
-        $('date').value =
-          today();
+// Run after the default browser reset; never call form.reset() from this handler.
+form.onreset = () => setTimeout(resetFields, 0);
 
-        $('result')
-          .classList
-          .remove('show');
-      },
-      0
-    );
+form.onsubmit = async e => {
+  e.preventDefault();
+  if (!form.reportValidity()) return;
+  const v = active();
+  if (!v) return;
+  const previous = fills(v).find(f => f.id === editingFillId);
+  const f = draftFill(previous);
+  f.id ||= uid();
 
+  const fields = {
+    fill_date: f.date,
+    distance_km: f.distance,
+    litres: f.litres,
+    price_per_litre: f.price,
+    odometer_km: f.odometer,
+    fill_type: fillType(f)
+  };
 
-/* --------------------
-   SAVE FILL
--------------------- */
-
-form.onsubmit =
-  async e => {
-    e.preventDefault();
-
-    const x =
-      vals();
-
-    const v =
-      active();
-
-    if (!x.ok) {
-      return form
-        .reportValidity();
-    }
-
-    const f = {
-      id:
-        uid(),
-
-      date:
-        $('date').value,
-
-      distance:
-        x.d,
-
-      litres:
-        x.l,
-
-      price:
-        x.p,
-
-      odometer:
-        x.o
-    };
-
+  if (previous) {
+    v.fills = v.fills.map(item => item.id === f.id ? f : item);
+    await mutate({ method: 'PATCH', path: '/fill_ups?id=eq.' + encodeURIComponent(f.id), body: fields });
+  } else {
     v.fills.unshift(f);
-
     await mutate({
-      method:
-        'POST',
-
-      path:
-        '/fill_ups',
-
-      body: {
-        id:
-          f.id,
-
-        workspace:
-          CFG.workspace ||
-          'default',
-
-        vehicle_id:
-          v.id,
-
-        fill_date:
-          f.date,
-
-        distance_km:
-          f.distance,
-
-        litres:
-          f.litres,
-
-        price_per_litre:
-          f.price,
-
-        odometer_km:
-          f.odometer
-      }
+      method: 'POST',
+      path: '/fill_ups?on_conflict=id',
+      body: { id: f.id, workspace: CFG.workspace || 'default', vehicle_id: v.id, created_at: f.createdAt, ...fields },
+      prefer: 'resolution=ignore-duplicates,return=minimal'
     });
+  }
+  reset();
+  render();
+  toast(previous ? 'Fill updated' : 'Fill saved');
+};
 
-    reset();
-    render();
+$('history').onclick = async e => {
+  const v = active();
+  if (!v) return;
+  const edit = e.target.closest('[data-edit-fill]');
+  if (edit) {
+    const f = fills(v).find(x => x.id === edit.dataset.editFill);
+    if (!f) return;
+    setFillMode(f.id);
+    $('fillType').value = fillType(f) || 'full';
+    $('date').value = f.date;
+    $('distance').value = f.distance;
+    $('litres').value = f.litres;
+    $('price').value = f.price;
+    $('odo').value = f.odometer ?? '';
+    preview();
+    $('fillTitle').scrollIntoView({ block: 'start' });
+    $('fillType').focus({ preventScroll: true });
+    return;
+  }
 
-    toast(
-      'Fill saved'
-    );
-  };
-
-
-/* --------------------
-   DELETE FILL
--------------------- */
-
-$('history').onclick =
-  async e => {
-    const b =
-      e.target.closest(
-        '[data-del]'
-      );
-
-    const v =
-      active();
-
-    if (
-      b &&
-      confirm(
-        'Delete this fill?'
-      )
-    ) {
-      v.fills =
-        v.fills.filter(
-          x =>
-            x.id !==
-            b.dataset.del
-        );
-
-      await mutate({
-        method:
-          'DELETE',
-
-        path:
-          '/fill_ups?id=eq.' +
-          encodeURIComponent(
-            b.dataset.del
-          )
-      });
-
-      render();
-
-      toast(
-        'Fill deleted'
-      );
-    }
-  };
+  const del = e.target.closest('[data-del]');
+  if (!del || !confirm('Delete this fill? If it was between other fills, check the following fill’s recorded distance.')) return;
+  v.fills = v.fills.filter(x => x.id !== del.dataset.del);
+  if (editingFillId === del.dataset.del) reset();
+  await mutate({ method: 'DELETE', path: '/fill_ups?id=eq.' + encodeURIComponent(del.dataset.del) });
+  render();
+  toast('Fill deleted');
+};
 
 
 /* --------------------
@@ -1344,6 +1202,7 @@ $('clear').onclick =
       )
     ) {
       v.fills = [];
+      reset();
 
       await mutate({
         method:
@@ -1566,14 +1425,13 @@ function renderRunningCosts() {
   if (!v) return;
   const end = today();
   const start = costPeriod === 'month' ? end.slice(0, 7) + '-01' : end.slice(0, 4) + '-01-01';
-  const entries = fills(v).filter(f => costPeriod === 'all' || (typeof f.date === 'string' && f.date >= start && f.date <= end));
-  const info = vehicleOverview(v, entries);
+  const info = vehicleOverview(v, f => costPeriod === 'all' || (typeof f.date === 'string' && f.date >= start && f.date <= end));
   $('periodSpend').textContent = money.format(info.spend);
-  $('periodLitres').textContent = num(info.litres, 1) + ' L';
+  $('periodLitres').textContent = num(info.litres, 2) + ' L';
   $('periodDistance').textContent = num(info.distance, 1) + ' km';
   $('periodEconomy').textContent = info.use === null ? '—' : num(info.use, 1) + ' L/100 km';
   $('periodFuelRate').textContent = info.rate === null ? '—' : money.format(info.rate) + '/100 km';
-  $('costPeriodSummary').textContent = (costPeriod === 'all' ? 'All recorded fills' : dateFmt(start) + ' – ' + dateFmt(end)) + ' · ' + entries.length + ' fill' + (entries.length === 1 ? '' : 's') + (entries.length ? '' : ' · No fills recorded for this period');
+  $('costPeriodSummary').textContent = (costPeriod === 'all' ? 'All recorded fills' : dateFmt(start) + ' – ' + dateFmt(end)) + ' · ' + info.count + ' fill' + (info.count === 1 ? '' : 's') + (info.count ? '' : ' · No fills recorded for this period');
 }
 document.querySelectorAll('[data-cost-period]').forEach(button => {
   button.addEventListener('click', () => {
@@ -1593,47 +1451,14 @@ function render() {
 
   renderRunningCosts();
 
-  const fs =
-    fills(v);
-
-  const t =
-    fs.reduce(
-      (a, x) => ({
-        d:
-          a.d +
-          x.distance,
-
-        l:
-          a.l +
-          x.litres,
-
-        s:
-          a.s +
-          x.litres *
-          x.price
-      }),
-
-      {
-        d: 0,
-        l: 0,
-        s: 0
-      }
-    );
-
-  const u =
-    fs
-      .map(
-        x =>
-          x.litres /
-          x.distance *
-          100
-      )
-      .filter(
-        Number.isFinite
-      );
-
-  const r =
-    u.slice(0, 3);
+  const fs = newestFirst(fills(v));
+  const { cycles, pending } = buildCycles(fs);
+  const info = totals(fs, cycles);
+  const t = { d: info.distance, l: info.litres, s: info.spend };
+  const byEnd = new Map(cycles.map(cycle => [cycle.end.id, cycle]));
+  const pendingIds = new Set(pending.map(fill => fill.id));
+  const u = cycles.map(cycle => cycle.use);
+  const r = u.slice(-3);
 
   const odos =
     fs
@@ -1650,18 +1475,7 @@ function render() {
         value;
     };
 
-  set(
-    'avgUse',
-
-    t.d
-      ? num(
-          t.l /
-          t.d *
-          100,
-          2
-        )
-      : '—'
-  );
+  set('avgUse', info.use === null ? '—' : num(info.use, 2));
 
   set(
     'rolling',
@@ -1700,17 +1514,7 @@ function render() {
       : '—'
   );
 
-  set(
-    'avgRate',
-
-    t.d
-      ? money.format(
-          t.s /
-          t.d *
-          100
-        )
-      : '—'
-  );
+  set('avgRate', info.rate === null ? '—' : money.format(info.rate));
 
   set(
     'spend',
@@ -1758,16 +1562,9 @@ function render() {
       : '—'
   );
 
-  set(
-    'costKm',
-
-    t.d
-      ? money.format(
-          t.s / t.d
-        ) + '/km'
-      : '—'
-  );
-
+  set('costKm', info.rate === null ? '—' : money.format(info.rate / 100) + '/km');
+  // Refresh an in-progress preview when a neighbouring fill changes.
+  if ($('result').classList.contains('show')) preview();
 
   /* --------------------
      FILL HISTORY DISPLAY
@@ -1789,31 +1586,19 @@ function render() {
                   </strong>
 
                   <div class="entry-main">
-                    ${num(
-                      x.litres /
-                      x.distance *
-                      100,
-                      2
-                    )} L/100 km
-                    ·
-                    ${money.format(
-                      x.litres *
-                      x.price /
-                      x.distance *
-                      100
-                    )}/100 km
+                    ${fillType(x) === 'partial'
+                      ? pendingIds.has(x.id) ? 'Partial Fill · awaiting full tank' : 'Partial Fill'
+                      : byEnd.has(x.id)
+                        ? 'Full Tank · ' + num(byEnd.get(x.id).use, 2) + ' L/100 km'
+                          + (byEnd.get(x.id).rate === null ? '' : ' · ' + money.format(byEnd.get(x.id).rate) + '/100 km')
+                        : 'Full Tank · no measured cycle'}
                   </div>
                 </div>
 
-                <button
-                  class="del"
-                  data-del="${esc(
-                    x.id
-                  )}"
-                  type="button"
-                >
-                  ✕
-                </button>
+                <div class="fill-entry-actions">
+                  <button class="secondary small" type="button" data-edit-fill="${esc(x.id)}">Edit</button>
+                  <button class="del" type="button" data-del="${esc(x.id)}" aria-label="Delete fill">✕</button>
+                </div>
 
               </div>
 
@@ -1883,19 +1668,11 @@ function render() {
     FT.lineChart(
       'chart',
 
-      fs
-        .slice()
-        .reverse()
-        .map(
-          x =>
-            x.litres /
-            x.distance *
-            100
-        ),
+      u,
 
       null,
 
-      'Your trend appears after the first fill'
+      'Your trend appears after a completed fuel cycle'
     );
   }
 }
