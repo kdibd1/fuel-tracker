@@ -1,0 +1,85 @@
+name: Fuel Tracker privacy cutover
+on:
+  push:
+    branches: [fuel-db-access-check]
+    paths: [.github/workflows/fuel-db-private-cutover.yml]
+permissions:
+  actions: read
+concurrency:
+  group: fuel-db-access-check
+  cancel-in-progress: false
+jobs:
+  private-cutover:
+    name: Require sign-in to shared history
+    if: github.repository == 'kdibd1/fuel-tracker' && github.ref == 'refs/heads/fuel-db-access-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: fuel-db-access-check
+    steps:
+      - name: Confirm the owner approved this exact run
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, re, time, urllib.request
+          run = os.environ.get('GITHUB_RUN_ID', '')
+          if os.environ.get('GITHUB_RUN_ATTEMPT') != '1' or not re.fullmatch(r'[0-9]+', run):
+              raise SystemExit('This change requires a fresh run and owner approval.')
+          request = urllib.request.Request(
+              'https://api.github.com/repos/kdibd1/fuel-tracker/actions/runs/' + run + '/approvals',
+              headers={'Authorization': 'Bearer ' + os.environ['GH_READ_TOKEN'], 'Accept': 'application/vnd.github+json'},
+          )
+          def approved(reviews):
+              return any(r.get('state') == 'approved'
+                  and r.get('user', {}).get('login') == 'kdibd1'
+                  and any(e.get('id') == 30979862570 and e.get('name') == 'fuel-db-access-check'
+                          for e in r.get('environments', []))
+                  for r in reviews if isinstance(r, dict))
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(request, timeout=8) as reply:
+                      reviews = json.loads(reply.read(65536))
+                  if isinstance(reviews, list) and approved(reviews):
+                      print('Verified repository owner approval for this exact run.')
+                      break
+              except (OSError, ValueError):
+                  pass
+              if attempt < 2:
+                  time.sleep(2)
+          else:
+              raise SystemExit('No verified owner approval. No database request sent.')
+          PYTHON
+      - name: Apply the reviewed transaction to Fuel Tracker only
+        env:
+          TOKEN: ${{ secrets.FUEL_SUPABASE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, hashlib, os, urllib.error, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          token = os.environ.get('TOKEN', '')
+          if not token.startswith('sbp_fc') or any(c.isspace() for c in token):
+              raise SystemExit('Missing or invalid scoped secret. No request sent.')
+          sql = '-- Atomic cutover. Run only after verified backup, both account IDs enrolled,\n-- the private frontend tested, and release approval. Does not change any rows.\nbegin;\nset local lock_timeout = \'5s\';\nlock table public.vehicles, public.fill_ups, public.service_entries, public.fuel_tracker_members\n  in share row exclusive mode;\n\ndo $$\nbegin\n  if (select count(*) from public.fuel_tracker_members where workspace = \'default\') <> 2 then\n    raise exception \'Expected exactly two enrolled accounts in the shared Fuel Tracker workspace\';\n  end if;\n  if exists (select 1 from public.vehicles where workspace is distinct from \'default\')\n     or exists (select 1 from public.fill_ups where workspace is distinct from \'default\')\n     or exists (select 1 from public.service_entries where workspace is distinct from \'default\') then\n    raise exception \'Unexpected workspace; verify memberships before cutover\';\n  end if;\n  if exists (select 1 from public.fill_ups f left join public.vehicles v\n        on v.id = f.vehicle_id and v.workspace = f.workspace where v.id is null)\n     or exists (select 1 from public.service_entries s left join public.vehicles v\n        on v.id = s.vehicle_id and v.workspace = s.workspace where v.id is null) then\n    raise exception \'A fuel or service record is not linked to a vehicle in its workspace\';\n  end if;\nend $$;\n\nalter table public.vehicles enable row level security;\nalter table public.fill_ups enable row level security;\nalter table public.service_entries enable row level security;\n\n-- Review names against the live policy catalog before applying.\ndrop policy if exists "fuel tracker vehicles" on public.vehicles;\ndrop policy if exists "fuel tracker fills" on public.fill_ups;\ndrop policy if exists "fuel tracker service entries" on public.service_entries;\n\ndo $$\nbegin\n  if exists (select 1 from pg_catalog.pg_policies where schemaname=\'public\'\n      and tablename in (\'vehicles\',\'fill_ups\',\'service_entries\')) then\n    raise exception \'Unexpected existing data policies; review before cutover\';\n  end if;\nend $$;\n\nrevoke all on table public.vehicles, public.fill_ups, public.service_entries from public, anon, authenticated;\ngrant select, insert, update, delete on table public.vehicles, public.fill_ups, public.service_entries to authenticated;\n\ncreate policy fuel_tracker_shared_vehicles on public.vehicles\n  for all to authenticated\n  using (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid())))\n  with check (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid())));\n\ncreate policy fuel_tracker_shared_fills on public.fill_ups\n  for all to authenticated\n  using (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid())))\n  with check (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid()))\n    and exists (select 1 from public.vehicles v where v.id = fill_ups.vehicle_id and v.workspace = fill_ups.workspace));\n\ncreate policy fuel_tracker_shared_service on public.service_entries\n  for all to authenticated\n  using (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid())))\n  with check (workspace in (select m.workspace from public.fuel_tracker_members m where m.user_id = (select auth.uid()))\n    and exists (select 1 from public.vehicles v where v.id = service_entries.vehicle_id and v.workspace = service_entries.workspace));\n\n-- Fail closed: do not commit if a separate per-column grant still permits anonymous access.\ndo $$\ndeclare target regclass;\nbegin\n  foreach target in array array[\'public.vehicles\'::regclass,\'public.fill_ups\'::regclass,\'public.service_entries\'::regclass]\n  loop\n    if has_any_column_privilege(\'anon\',target,\'SELECT\')\n       or has_any_column_privilege(\'anon\',target,\'INSERT\')\n       or has_any_column_privilege(\'anon\',target,\'UPDATE\')\n       or has_table_privilege(\'anon\',target,\'DELETE\') then\n      raise exception \'Anonymous grants remain; no access changes committed\';\n    end if;\n  end loop;\nend $$;\n\nnotify pgrst, \'reload schema\';\ncommit;\n\nselect true as fuel_tracker_private_cutover_ok;\n'
+          if hashlib.sha256(sql.encode()).hexdigest() != '6a32261ebbe5fc3f2203f98580660453a3c2a7907b2faaf38495da31c77a2d17':
+              raise SystemExit('SQL checksum does not match. No request sent.')
+          req = urllib.request.Request(
+              'https://api.supabase.com/v1/projects/orsppvmafrqqqpxfvwsu/database/query',
+              data=json.dumps({'query': sql, 'read_only': False}).encode(),
+              headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+              method='POST',
+          )
+          try:
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=40) as response:
+                  result = json.loads(response.read(8192))
+          except urllib.error.HTTPError as err:
+              raise SystemExit(f'Supabase returned HTTP {err.code}. Verify live access before any retry.') from None
+          except (OSError, ValueError):
+              raise SystemExit('The outcome is uncertain. Verify live access before any retry.') from None
+          if result != [{'fuel_tracker_private_cutover_ok': True}]:
+              raise SystemExit('Unexpected response. Verify live access before any retry.')
+          print('Fuel Tracker privacy transaction and anonymous-grant verification completed.')
+          PYTHON
