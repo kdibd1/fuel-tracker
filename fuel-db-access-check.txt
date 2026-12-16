@@ -1,0 +1,1 @@
+This is a no-database workflow rehearsal. Only a dummy value can be read; no app deployment or Supabase request is made.
