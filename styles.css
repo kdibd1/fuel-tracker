@@ -18,3 +18,8 @@
 .fill-entry-actions{display:flex;align-items:flex-start;gap:6px;flex-shrink:0}
 .fill-entry-actions button{min-width:44px;min-height:44px}
 #history .entry-top{gap:6px}
+
+/* Sign-in precedes any private data on the picker. */
+#authStatus { margin-bottom: 14px; }
+#deniedSignOut, #legacyBackup { margin-top: 12px; }
+#privateVehicles[hidden] { display:none; }

@@ -1,0 +1,6 @@
+{
+  "name": "fuel-tracker-auth-build",
+  "private": true,
+  "scripts": {"build": "esbuild auth-entry.js --bundle --minify --platform=browser --target=es2022 --legal-comments=inline --outfile=../vendor/fuel-auth.js"},
+  "devDependencies": {"@supabase/auth-js": "2.120.0", "esbuild": "0.28.2"}
+}

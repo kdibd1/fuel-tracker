@@ -1,4 +1,6 @@
 """Isolated mobile/browser checks; the real cloud API is never contacted."""
+import base64
+import json
 from datetime import datetime
 import os
 from urllib.parse import parse_qs, urlparse
@@ -24,6 +26,22 @@ def run(pw, width, height, mobile):
                 dict(id='v2', rego='LEGACY', nickname='Legacy car')]
     sent = []
     offline = False
+    accounts = {email + '@example.invalid': '00000000-0000-4000-8000-00000000000' + str(i)
+                for i, email in enumerate(('kobie', 'wifey', 'outsider'), 1)}
+    tokens = {}
+    anonymous_data_requests = []
+
+    def fake_token(uid):
+        segment = lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip('=')
+        token = segment({'alg':'HS256','typ':'JWT'}) + '.' + segment({'sub':uid,'role':'authenticated','exp':1797350400}) + '.test'
+        tokens[token] = uid
+        return token
+
+    def login(page, person):
+        page.locator('#fuelEmail').fill(person + '@example.invalid')
+        page.locator('#fuelPassword').fill('fixture-password')
+        page.locator('#signInButton').click()
+
 
     def mock(route):
         request = route.request
@@ -35,7 +53,7 @@ def run(pw, width, height, mobile):
             ))
         if request.url.startswith(BASE + '/'):
             return route.continue_()
-        if url.hostname != 'fuel-fixture.invalid' or '/rest/v1/' not in url.path:
+        if url.hostname != 'fuel-fixture.invalid':
             return route.abort()
         if offline:
             return route.abort()
@@ -47,6 +65,29 @@ def run(pw, width, height, mobile):
                 **headers, 'Access-Control-Allow-Headers': '*',
                 'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE'
             })
+        uid = tokens.get(request.headers.get('authorization','').removeprefix('Bearer '))
+        if url.path == '/auth/v1/token':
+            supplied = request.post_data_json
+            email = supplied['email']
+            uid = accounts[email]
+            token = fake_token(uid)
+            return route.fulfill(headers=headers, json={
+                'access_token':token, 'refresh_token':'fixture-refresh-'+uid,
+                'expires_in':3600, 'token_type':'bearer',
+                'user':{'id':uid,'email':email,'role':'authenticated','aud':'authenticated',
+                        'app_metadata':{},'user_metadata':{},'is_anonymous':False}
+            })
+        if url.path == '/auth/v1/logout':
+            return route.fulfill(headers=headers, status=204)
+        if '/rest/v1/' not in url.path:
+            return route.abort()
+        if not uid:
+            anonymous_data_requests.append(table)
+            return route.fulfill(headers=headers, status=401)
+        if table == 'fuel_tracker_members':
+            return route.fulfill(headers=headers, json=[] if uid == accounts['outsider@example.invalid']
+                                 else [{'workspace':'test'}])
+        assert uid != accounts['outsider@example.invalid'], 'Non-member attempted private API'
         if request.method == 'GET':
             rows = (vehicles if table == 'vehicles' else
                     sorted(remote, key=lambda f: (f['fill_date'], f['created_at']), reverse=True)
@@ -72,9 +113,23 @@ def run(pw, width, height, mobile):
     page = context.new_page()
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
+    page.add_init_script("""
+        if (!localStorage.getItem('fuelTracker.data.v2')) {
+          localStorage.setItem('fuelTracker.data.v2', '{"version":2,"vehicles":[{"id":"old-local","rego":"OLDONLY","fills":[]}]}');
+          localStorage.setItem('fuelTracker.pending.v1', '[{"method":"DELETE","path":"/fill_ups?id=eq.legacy"}]');
+        }
+    """)
     page.clock.set_fixed_time(datetime.fromisoformat('2026-12-15T04:00:00+00:00'))
     page.goto(BASE, wait_until='domcontentloaded')
+    expect(page.locator('#fuelSignIn')).to_be_visible()
+    expect(page.locator('#fuelUpdated')).to_be_visible()
+    expect(page.locator('#privateVehicles')).not_to_be_visible()
+    login(page, 'kobie')
     expect(page.locator('#sync')).to_have_text('Synced')
+    expect(page.locator('#downloadLegacy')).to_be_visible()
+    assert sent == [], 'Old anonymous queue must not be replayed'
+    assert 'OLDONLY' not in page.locator('#vehicleGrid').inner_text()
+
     expect(page.locator('.vehicle-tile[data-id="v2"]')).to_contain_text('7.0 L/100 km')
     page.evaluate('''() => {
       const draw = FuelTracker.lineChart;
@@ -160,9 +215,36 @@ def run(pw, width, height, mobile):
     expect(page.locator('#history')).to_contain_text('Partial Fill · awaiting full tank')
     assert len(remote) == 4
     assert not errors, errors
+
+    # A different browser and login see the same server rows, not Kobie's cache.
+    second = browser.new_context(viewport={'width':width,'height':height}, timezone_id='Australia/Brisbane')
+    second.route('**/*', mock)
+    other = second.new_page()
+    other.goto(BASE, wait_until='domcontentloaded')
+    login(other, 'wifey')
+    expect(other.locator('#sync')).to_have_text('Synced')
+    other.locator('.vehicle-tile[data-id="v1"]').click()
+    expect(other.locator('#history')).to_contain_text('7.44 L')
+    other.locator('#history article').filter(has_text='7.44 L').get_by_role('button',name='Edit').click()
+    other.locator('#litres').fill('8.44')
+    other.locator('#saveFill').click()
+    expect(other.locator('#history')).to_contain_text('8.44 L')
+    page.reload(wait_until='domcontentloaded')
+    expect(page.locator('#sync')).to_have_text('Synced')
+    page.locator('.vehicle-tile[data-id="v1"]').click()
+    expect(page.locator('#history')).to_contain_text('8.44 L')
+    page.locator('#back').click()
+    page.locator('#fuelSignOut').click()
+    expect(page.locator('#fuelSignIn')).to_be_visible()
+    expect(page.locator('#privateVehicles')).not_to_be_visible()
+    assert page.locator('#history').text_content() == ''
+    login(page, 'outsider')
+    expect(page.locator('#authStatus')).to_have_text('This account is not on the Fuel Tracker access list.')
+    expect(page.locator('#privateVehicles')).not_to_be_visible()
+    assert not anonymous_data_requests, anonymous_data_requests
     browser.close()
 
 with sync_playwright() as pw:
     for size in [(390, 844, True), (1440, 950, False)]:
         run(pw, *size)
-        print(f'PASS {size[0]}×{size[1]}: preview, dashboard, period/fleet stats, chart, history edit/delete, offline queue and reload')
+        print(f'PASS {size[0]}×{size[1]}: preview, dashboard, period/fleet stats, chart, history edit/delete, two accounts, denied outsider, legacy cache quarantine, offline queue and reload')

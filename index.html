@@ -87,6 +87,24 @@
     </section>
 
 
+    <section class="card" id="fuelSignIn" aria-labelledby="fuelSignInTitle">
+      <h2 id="fuelSignInTitle">Sign in to Fuel Tracker</h2>
+      <p id="authStatus" class="muted" aria-live="polite">Sign in to see your shared vehicles and fills.</p>
+      <form id="fuelSignInForm" class="form-grid">
+        <label>Email <input id="fuelEmail" type="email" autocomplete="username" required></label>
+        <label>Password <input id="fuelPassword" type="password" autocomplete="current-password" required></label>
+        <button id="signInButton" class="primary wide" type="submit">Sign in</button>
+      </form>
+      <button id="deniedSignOut" class="secondary small hidden" type="button">Sign out</button>
+    </section>
+    <section class="card hidden" id="fuelSignedIn" aria-label="Fuel Tracker account">
+      <div class="head"><p class="muted">Shared Fuel Tracker</p><button id="fuelSignOut" class="secondary small" type="button">Sign out</button></div>
+      <div id="legacyBackup" class="hidden">
+        <p class="muted">This browser has records from before sign-in. They’re kept separately and won’t overwrite your shared history.</p>
+        <button id="downloadLegacy" class="secondary small" type="button">Download old local backup</button>
+      </div>
+    </section>
+    <div id="privateVehicles" class="hidden">
     <section class="card" aria-labelledby="fleetTitle">
       <div class="head"><h2 id="fleetTitle">Your fleet</h2></div>
       <p id="fleetCoverage" class="muted"></p>
@@ -112,6 +130,7 @@
       id="vehicleGrid"
       class="vehicle-grid"
     ></div>
+    </div>
 
   </section>
 
@@ -651,6 +670,7 @@
 
 <script src="config.js"></script>
 <script src="fill-cycles.js"></script>
+<script src="vendor/fuel-auth.js"></script>
 <script src="app.js"></script>
 <script src="charts.js"></script>
 <script src="fuel-prices.js"></script>

@@ -25,13 +25,13 @@ const { buildCycles, fillType, newestFirst, purchaseCost, totals } = window.Fuel
 const CFG =
   window.FUEL_TRACKER_CONFIG || {};
 
-const KEY =
+const LEGACY_KEY =
   'fuelTracker.data.v2';
 
 const OLD =
   'fuelTracker.entries.v1';
 
-const OPS =
+const LEGACY_OPS =
   'fuelTracker.pending.v1';
 
 
@@ -118,34 +118,13 @@ function dateFmt(s) {
    APPLICATION STATE
 -------------------- */
 
-let data =
-  parse(
-    localStorage.getItem(KEY),
-    {
-      version: 2,
-      vehicles: []
-    }
-  );
-
-let legacy =
-  parse(
-    localStorage.getItem(OLD),
-    []
-  );
-
+const emptyData = () => ({ version: 2, vehicles: [] });
+let data = emptyData();
 let activeId = null;
-
-if (!Array.isArray(data.vehicles)) {
-  data = {
-    version: 2,
-    vehicles: []
-  };
-}
-
-if (!Array.isArray(legacy)) {
-  legacy = [];
-}
-
+let access = null;
+let stateEpoch = 0;
+let authCheck = 0;
+let localRevision = 0;
 
 /* --------------------
    SUPABASE CONFIG
@@ -162,16 +141,164 @@ const headers = {
   apikey:
     CFG.supabasePublishableKey,
 
-  Authorization:
-    'Bearer ' +
-    CFG.supabasePublishableKey,
-
   'Content-Type':
     'application/json',
 
   Prefer:
     'return=minimal'
 };
+
+const authClient = configured && window.FuelAuthClient ? new window.FuelAuthClient({
+  url: CFG.supabaseUrl.replace(/\/$/, '') + '/auth/v1',
+  headers: { apikey: CFG.supabasePublishableKey },
+  storageKey: 'fuel-tracker-auth:' + CFG.supabaseUrl,
+  autoRefreshToken: true,
+  persistSession: true,
+  detectSessionInUrl: false
+}) : null;
+
+const workspace = CFG.workspace || 'default';
+const storageScope = uid => 'fuelTracker.private.v1:' + CFG.supabaseUrl + ':' + workspace + ':' + uid;
+const authStatus = message => { $('authStatus').textContent = message; };
+
+function setAccess(session, allowed, message) {
+  const nextUser = allowed ? session.user.id : null;
+  const previousUser = access?.userId ?? null;
+  if (previousUser !== nextUser) {
+    stateEpoch++;
+    activeId = null;
+    data = emptyData();
+    for (const id of ['history', 'serviceReminder', 'vehicleGrid', 'fleetComparison']) $(id).replaceChildren();
+    for (const id of ['vRego', 'vName']) $(id).textContent = '';
+    document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+    document.querySelectorAll('dialog form').forEach(form => form.reset());
+    reset();
+  }
+
+  access = allowed ? { userId: nextUser, scope: storageScope(nextUser), token: session.access_token, epoch: stateEpoch } : null;
+  if (allowed && previousUser !== nextUser) {
+    const saved = parse(localStorage.getItem(access.scope + ':data'), emptyData());
+    if (Array.isArray(saved.vehicles)) data = saved;
+  }
+  $('fuelSignIn').classList.toggle('hidden', allowed);
+  $('fuelSignInForm').classList.toggle('hidden', Boolean(session));
+  $('deniedSignOut').classList.toggle('hidden', !session || allowed);
+  $('fuelSignedIn').classList.toggle('hidden', !allowed);
+  $('privateVehicles').classList.toggle('hidden', !allowed);
+  $('legacyBackup').classList.toggle('hidden', !allowed || ![LEGACY_KEY, OLD, LEGACY_OPS].some(key => localStorage.getItem(key)));
+  authStatus(message);
+  if (!allowed) status('Private records locked');
+  if (previousUser !== nextUser || !allowed) {
+    if ($('kuttabulDashboard').classList.contains('hidden')) picker();
+  }
+}
+
+async function checkMembership(session) {
+  const check = ++authCheck;
+  if (!session?.user?.id || !session.access_token || session.user.is_anonymous) {
+    setAccess(null, false, 'Sign in to see your shared vehicles and fills.');
+    return;
+  }
+  const verifiedKey = storageScope(session.user.id) + ':verified';
+  if (access && access.userId !== session.user.id) setAccess(session, false, 'Checking account access…');
+  const params = new URLSearchParams({
+    select: 'workspace', user_id: 'eq.' + session.user.id, workspace: 'eq.' + workspace, limit: '1'
+  });
+
+  try {
+    const res = await fetch(base() + '/fuel_tracker_members?' + params, {
+      headers: { apikey: CFG.supabasePublishableKey, Authorization: 'Bearer ' + session.access_token },
+      cache: 'no-store'
+    });
+    if (check !== authCheck) return;
+    if (!res.ok) {
+      localStorage.removeItem(verifiedKey);
+      setAccess(session, false, 'Could not verify Fuel Tracker access. Sign out and try again.');
+      return;
+    }
+    const rows = await res.json();
+    if (check !== authCheck) return;
+    if (!Array.isArray(rows) || rows.length !== 1 || rows[0].workspace !== workspace) {
+      localStorage.removeItem(verifiedKey);
+      setAccess(session, false, 'This account is not on the Fuel Tracker access list.');
+      return;
+    }
+    localStorage.setItem(verifiedKey, '1');
+    setAccess(session, true, '');
+    await sync();
+  } catch (error) {
+    if (check !== authCheck) return;
+    const offline = error instanceof TypeError && localStorage.getItem(verifiedKey) === '1';
+    setAccess(session, offline, 'Could not check access. Connect to the internet and try again.');
+    if (offline) status('Offline cache', 'offline');
+  }
+}
+
+function startAuth() {
+  if (!authClient) {
+    $('signInButton').disabled = true;
+    authStatus('Private sync is not configured.');
+    return;
+  }
+
+  authClient.onAuthStateChange((event, session) => {
+    // Keep the async membership check outside the auth client's callback lock.
+    setTimeout(() => { void checkMembership(session); }, 0);
+  });
+
+  $('fuelSignInForm').onsubmit = async event => {
+    event.preventDefault();
+    if ($('signInButton').disabled) return;
+    const password = $('fuelPassword').value;
+    $('fuelPassword').value = '';
+    $('signInButton').disabled = true;
+    authStatus('Signing in…');
+    try {
+      const { error } = await authClient.signInWithPassword({ email: $('fuelEmail').value.trim(), password });
+      if (error) authStatus('Could not sign in. Check your details and try again.');
+    } catch {
+      authStatus('Could not sign in. Check your connection and try again.');
+    } finally {
+      $('signInButton').disabled = false;
+    }
+  };
+
+  async function signOut() {
+    ++authCheck;
+    setAccess(null, false, 'Signing out…');
+    $('signInButton').disabled = true;
+    try {
+      const { error } = await authClient.signOut({ scope: 'local' });
+      if (error) throw error;
+      authStatus('Signed out on this device.');
+    } catch {
+      // Drop the browser's saved session even if offline. Keep unsynced entries.
+      localStorage.removeItem('fuel-tracker-auth:' + CFG.supabaseUrl);
+      location.reload();
+    } finally {
+      $('signInButton').disabled = false;
+    }
+  }
+
+  $('fuelSignOut').onclick = signOut;
+  $('deniedSignOut').onclick = signOut;
+  $('downloadLegacy').onclick = () => {
+    if (!access) return;
+    const backup = Object.fromEntries([LEGACY_KEY, OLD, LEGACY_OPS]
+      .map(k => [k, parse(localStorage.getItem(k), null)]));
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+    a.download = 'fuel-tracker-old-device-backup.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+}
+
+async function reconnect() {
+  if (!authClient) return;
+  const { data: sessionData } = await authClient.getSession();
+  await checkMembership(sessionData.session);
+}
 
 function base() {
   return (
@@ -211,10 +338,7 @@ function services(v) {
 }
 
 function cache() {
-  localStorage.setItem(
-    KEY,
-    JSON.stringify(data)
-  );
+  if (access) localStorage.setItem(access.scope + ':data', JSON.stringify(data));
 }
 
 function status(s, kind = '') {
@@ -247,120 +371,74 @@ function toast(s) {
    SUPABASE API
 -------------------- */
 
-async function api(
-  path,
-  opt = {}
-) {
-  const r =
-    await fetch(
-      base() + path,
-      {
-        ...opt,
-
-        headers: {
-          ...headers,
-          ...opt.headers
-        }
-      }
-    );
-
-  const text =
-    await r.text();
-
+async function api(path, opt = {}, expected = access) {
+  if (!expected || access?.epoch !== expected.epoch) throw new Error('Account changed');
+  const r = await fetch(base() + path, {
+    ...opt, cache: 'no-store',
+    headers: { ...headers, Authorization: 'Bearer ' + access.token, ...opt.headers }
+  });
+  const body = await r.text();
+  if (access?.epoch !== expected.epoch) throw new Error('Account changed');
   if (!r.ok) {
-    throw Error(
-      text || r.statusText
-    );
+    const error = new Error('Sync request failed');
+    error.status = r.status;
+    throw error;
   }
-
-  return text
-    ? JSON.parse(text)
-    : null;
+  return body ? JSON.parse(body) : null;
 }
 
-function queue(op) {
-  const q =
-    parse(
-      localStorage.getItem(OPS),
-      []
-    );
-
-  q.push(op);
-
-  localStorage.setItem(
-    OPS,
-    JSON.stringify(q)
-  );
+async function send(op, expected) {
+  return api(op.path, {
+    method: op.method,
+    body: op.body ? JSON.stringify(op.body) : undefined,
+    headers: op.prefer ? { Prefer: op.prefer } : undefined
+  }, expected);
 }
 
-async function send(op) {
-  return api(
-    op.path,
-    {
-      method: op.method,
-
-      body:
-        op.body
-          ? JSON.stringify(
-              op.body
-            )
-          : undefined,
-
-      headers:
-        op.prefer
-          ? {
-              Prefer:
-                op.prefer
-            }
-          : undefined
-    }
-  );
+function syncFailure(error, expected) {
+  if (access?.epoch !== expected.epoch) return;
+  if ([401, 403].includes(error.status)) {
+    localStorage.removeItem(expected.scope + ':verified');
+    ++authCheck;
+    setAccess({user: {id: expected.userId}}, false, 'Your session needs to be verified again. Sign out and sign in.');
+    return;
+  }
+  status(error instanceof TypeError ? 'Saved offline' : 'Sync needs attention', 'offline');
 }
 
 async function mutate(op) {
+  const expected = access;
+  if (!expected) return;
+  localRevision++;
+  const key = expected.scope + ':queue';
+  const q = parse(localStorage.getItem(key), []);
+  q.push(op);
+  localStorage.setItem(key, JSON.stringify(q));
   cache();
-
-  if (!configured) {
-    status(
-      'Local only',
-      'offline'
-    );
-
-    return;
-  }
-
   try {
-    queue(op);
-    await flush();
-
-    status(
-      'Synced',
-      'online'
-    );
-
-  } catch (e) {
-    status(
-      'Saved offline',
-      'offline'
-    );
+    await flush(expected);
+    if (access?.epoch === expected.epoch) status('Synced', 'online');
+  } catch (error) {
+    syncFailure(error, expected);
   }
 }
 
-let flushInFlight;
-function flush() {
-  if (!flushInFlight) {
-    flushInFlight = (async () => {
-      let q = parse(localStorage.getItem(OPS), []);
+const flushing = new Map();
+function flush(expected) {
+  if (!flushing.has(expected.epoch)) {
+    const key = expected.scope + ':queue';
+    const work = (async () => {
+      let q = parse(localStorage.getItem(key), []);
       while (q.length) {
-        await send(q[0]);
-        // Keep anything added while this request was in flight.
-        q = parse(localStorage.getItem(OPS), []).slice(1);
-        if (q.length) localStorage.setItem(OPS, JSON.stringify(q));
-        else localStorage.removeItem(OPS);
+        await send(q[0], expected);
+        q = parse(localStorage.getItem(key), []).slice(1);
+        if (q.length) localStorage.setItem(key, JSON.stringify(q));
+        else localStorage.removeItem(key);
       }
-    })().finally(() => { flushInFlight = null; });
+    })().finally(() => flushing.delete(expected.epoch));
+    flushing.set(expected.epoch, work);
   }
-  return flushInFlight;
+  return flushing.get(expected.epoch);
 }
 
 
@@ -368,18 +446,27 @@ function flush() {
    FULL DATABASE SYNC
 -------------------- */
 
-async function sync() {
-  if (!configured) {
-    return status(
-      'Setup needed',
-      'offline'
-    );
+async function allRows(path, expected) {
+  const all = [];
+  const size = 500;
+  for (let offset = 0; ; offset += size) {
+    const page = await api(path + '&limit=' + size + '&offset=' + offset, {}, expected);
+    if (!Array.isArray(page)) throw new Error('Incomplete sync response');
+    all.push(...page);
+    if (page.length < size) return all;
   }
+}
 
+let syncSequence = 0;
+async function sync() {
+  const expected = access;
+  if (!expected) return;
+  const sequence = ++syncSequence;
   status('Syncing…');
 
   try {
-    await flush();
+    await flush(expected);
+    const revision = localRevision;
 
     const ws =
       encodeURIComponent(
@@ -393,46 +480,28 @@ async function sync() {
       ss
     ] =
       await Promise.all([
-        api(
+        allRows(
           `/vehicles?workspace=eq.${ws}` +
           `&select=id,rego,nickname` +
-          `&order=created_at.asc`
+          `&order=created_at.asc,id.asc`, expected
         ),
 
-        api(
+        allRows(
           `/fill_ups?workspace=eq.${ws}` +
           `&select=id,vehicle_id,fill_date,distance_km,litres,price_per_litre,odometer_km,fill_type,created_at` +
-          `&order=fill_date.desc,created_at.desc,id.desc`
+          `&order=fill_date.desc,created_at.desc,id.desc`, expected
         ),
 
-        api(
+        allRows(
           `/service_entries?workspace=eq.${ws}` +
           `&select=id,vehicle_id,service_date,odometer_km,note,next_service_odometer_km,next_service_date` +
-          `&order=service_date.desc,created_at.desc`
+          `&order=service_date.desc,created_at.desc,id.desc`, expected
         )
       ]);
 
-    if (
-      !vs.length &&
-      data.vehicles.length
-    ) {
-      for (
-        const v of
-        data.vehicles
-      ) {
-        await uploadVehicle(v);
-      }
-
-      return sync();
-    }
-
-    const local =
-      new Map(
-        data.vehicles.map(
-          v => [v.id, v]
-        )
-      );
-
+    if (access?.epoch !== expected.epoch || sequence !== syncSequence || revision !== localRevision) return;
+    // Never treat an empty result as authorization to upload the old anonymous cache.
+    if (parse(localStorage.getItem(expected.scope + ':queue'), []).length) return;
     data.vehicles =
       vs.map(v => ({
         id: v.id,
@@ -501,154 +570,17 @@ async function sync() {
             }))
       }));
 
-    for (
-      const v of
-      local.values()
-    ) {
-      if (
-        !data.vehicles.some(
-          x => x.id === v.id
-        )
-      ) {
-        await uploadVehicle(v);
-
-        data.vehicles.push(v);
-      }
-    }
-
     cache();
     if (active()) render();
-    else picker();
+    else if ($('kuttabulDashboard').classList.contains('hidden')) picker();
 
     status(
       'Synced',
       'online'
     );
 
-  } catch (e) {
-    console.error(e);
-
-    status(
-      'Offline cache',
-      'offline'
-    );
-  }
-}
-
-
-/* --------------------
-   UPLOAD LOCAL VEHICLE
--------------------- */
-
-async function uploadVehicle(v) {
-  const ws =
-    CFG.workspace ||
-    'default';
-
-  await send({
-    method: 'POST',
-
-    path:
-      '/vehicles?on_conflict=id',
-
-    body: {
-      id:
-        v.id,
-
-      workspace:
-        ws,
-
-      rego:
-        v.rego,
-
-      nickname:
-        v.nickname || null
-    },
-
-    prefer:
-      'resolution=merge-duplicates,return=minimal'
-  });
-
-  if (fills(v).length) {
-    await send({
-      method: 'POST',
-
-      path:
-        '/fill_ups?on_conflict=id',
-
-      body:
-        fills(v).map(
-          (f, index) => ({
-            id:
-              f.id,
-
-            workspace:
-              ws,
-
-            vehicle_id:
-              v.id,
-
-            fill_date:
-              f.date,
-
-            distance_km:
-              f.distance,
-
-            litres:
-              f.litres,
-
-            price_per_litre:
-              f.price,
-
-            fill_type: fillType(f),
-            created_at: f.createdAt || new Date(946684800000 - index).toISOString(),
-
-            odometer_km:
-              f.odometer
-          })
-        ),
-
-      prefer:
-        'resolution=merge-duplicates,return=minimal'
-    });
-  }
-
-  if (services(v).length) {
-    await send({
-      method: 'POST',
-
-      path:
-        '/service_entries?on_conflict=id',
-
-      body:
-        services(v).map(
-          s => ({
-            id:
-              s.id,
-
-            workspace:
-              ws,
-
-            vehicle_id:
-              v.id,
-
-            service_date:
-              s.date,
-
-            odometer_km:
-              s.odometer,
-
-            next_service_odometer_km: s.nextServiceOdometer ?? null,
-            next_service_date: s.nextServiceDate || null,
-
-            note:
-              s.note || null
-          })
-        ),
-
-      prefer:
-        'resolution=merge-duplicates,return=minimal'
-    });
+  } catch (error) {
+    syncFailure(error, expected);
   }
 }
 
@@ -710,24 +642,7 @@ function picker() {
     .classList
     .remove('hidden');
 
-  $('legacy')
-    .classList
-    .toggle(
-      'hidden',
-      !legacy.length ||
-      data.vehicles.length
-    );
-
-  $('legacy').textContent =
-    legacy.length +
-    ` existing fill${
-      legacy.length === 1
-        ? ''
-        : 's'
-    } found. ` +
-    'They will move safely into the first vehicle you add.';
-
-  $('vehicleGrid').innerHTML =
+  $('vehicleGrid').innerHTML = access ?
     data.vehicles
       .map(v => `
         <button
@@ -772,7 +687,7 @@ function picker() {
           Set up another rego
         </span>
       </button>
-    `;
+    ` : '';
 }
 
 
@@ -781,6 +696,7 @@ function picker() {
 -------------------- */
 
 function openVehicle(id) {
+  if (!access) return;
   activeId = id;
 
   const v = active();
@@ -881,6 +797,7 @@ $('cancel').onclick =
 $('vForm').onsubmit =
   async e => {
     e.preventDefault();
+    if (!access) return;
 
     const rego =
       $('rego')
@@ -922,23 +839,6 @@ $('vForm').onsubmit =
         nickname;
 
     } else {
-      const old =
-        data.vehicles.length
-          ? []
-          : legacy.map(
-              x => ({
-                ...x,
-
-                id:
-                  x.id ||
-                  uid(),
-
-                odometer:
-                  x.odometer ??
-                  null
-              })
-            );
-
       v = {
         id:
           uid(),
@@ -947,8 +847,7 @@ $('vForm').onsubmit =
 
         nickname,
 
-        fills:
-          old,
+        fills: [],
 
         services:
           []
@@ -959,12 +858,6 @@ $('vForm').onsubmit =
       activeId =
         v.id;
 
-      if (old.length) {
-        localStorage
-          .removeItem(OLD);
-
-        legacy = [];
-      }
     }
 
     await mutate({
@@ -991,15 +884,6 @@ $('vForm').onsubmit =
       prefer:
         'resolution=merge-duplicates,return=minimal'
     });
-
-    if (
-      v.fills.length ||
-      services(v).length
-    ) {
-      try {
-        await uploadVehicle(v);
-      } catch {}
-    }
 
     $('vDialog').close();
 
@@ -1913,8 +1797,9 @@ FT.openVehicle =
 FT.render =
   render;
 
-FT.sync =
-  sync;
+FT.sync = sync;
+FT.startAuth = startAuth;
+FT.reconnect = reconnect;
 
 FT.reset =
   reset;

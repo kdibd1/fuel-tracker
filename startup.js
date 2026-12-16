@@ -50,7 +50,7 @@ FT.bindFuelRefresh();
 window.addEventListener(
   'online',
   () => {
-    FT.sync();
+    void FT.reconnect();
   }
 );
 
@@ -76,6 +76,6 @@ FT.picker();
 
 FT.loadFuel();
 
-FT.sync();
+FT.startAuth();
 
 })();
