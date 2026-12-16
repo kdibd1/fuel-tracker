@@ -1,4 +1,4 @@
-name: Fuel Tracker Supabase read-only check
+name: Fuel Tracker private sign-in preflight
 on:
   push:
     branches: [fuel-db-access-check]
@@ -9,13 +9,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-only:
-    name: Verify Fuel Tracker database access
+    name: Check two memberships without changing records
     if: github.repository == 'kdibd1/fuel-tracker' && github.ref == 'refs/heads/fuel-db-access-check'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     environment: fuel-db-access-check
     steps:
-      - name: Run a constant-only Supabase read
+      - name: Check membership and workspace readiness
         env:
           TOKEN: ${{ secrets.FUEL_SUPABASE_TOKEN }}
         run: |
@@ -31,7 +31,7 @@ jobs:
               raise SystemExit('Missing or invalid scoped Supabase secret. No request sent.')
           request = urllib.request.Request(
               'https://api.supabase.com/v1/projects/orsppvmafrqqqpxfvwsu/database/query/read-only',
-              data=json.dumps({'query': 'select 1 as fuel_tracker_access_ok;'}).encode(),
+              data=json.dumps({'query': "select\n  not row_security_active('public.fuel_tracker_members'::regclass) as membership_visible,\n  (select count(*) = 2 and count(*) filter (where workspace = 'default') = 2\n     from public.fuel_tracker_members) as exactly_two_shared_members,\n  not exists (select 1 from public.vehicles where workspace is distinct from 'default')\n    and not exists (select 1 from public.fill_ups where workspace is distinct from 'default')\n    and not exists (select 1 from public.service_entries where workspace is distinct from 'default') as history_in_shared_workspace,\n  exists (select 1 from information_schema.columns where table_schema='public' and table_name='fill_ups'\n    and column_name='fill_type' and data_type='text') as partial_fill_schema_ready;"}).encode(),
               headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
               method='POST',
           )
@@ -42,7 +42,14 @@ jobs:
               raise SystemExit(f'Supabase read-only check returned HTTP {err.code}.') from None
           except (ValueError, OSError):
               raise SystemExit('Supabase could not be reached or returned an invalid result.') from None
-          if result != [{'fuel_tracker_access_ok': 1}]:
-              raise SystemExit('Unexpected response to the constant-only check.')
-          print('Verified Fuel Tracker Supabase read-only access. No tables or records queried.')
+          if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
+              raise SystemExit('Unexpected response to the private sign-in preflight.')
+          row = result[0]
+          if row.get('membership_visible') is not True:
+              raise SystemExit('Cannot independently verify membership through the read-only role.')
+          if row.get('exactly_two_shared_members') is not True:
+              raise SystemExit('The required two memberships could not be confirmed.')
+          if row.get('history_in_shared_workspace') is not True or row.get('partial_fill_schema_ready') is not True:
+              raise SystemExit('Workspace or partial-fill schema needs inspection before release.')
+          print('Preflight passed: two shared memberships and compatible history. No rows changed.')
           PY
