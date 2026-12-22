@@ -1,0 +1,85 @@
+name: Fuel Tracker health endpoint installation
+on:
+  push:
+    branches: [fuel-db-access-check]
+    paths: [.github/workflows/fuel-db-health-install.yml]
+permissions:
+  actions: read
+concurrency:
+  group: fuel-db-access-check
+  cancel-in-progress: false
+jobs:
+  install-health:
+    name: Install read-only database health endpoint
+    if: github.repository == 'kdibd1/fuel-tracker' && github.ref == 'refs/heads/fuel-db-access-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: fuel-db-access-check
+    steps:
+      - name: Confirm the owner approved this exact run
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, re, time, urllib.request
+          run = os.environ.get('GITHUB_RUN_ID', '')
+          if os.environ.get('GITHUB_RUN_ATTEMPT') != '1' or not re.fullmatch(r'[0-9]+', run):
+              raise SystemExit('This change requires a fresh run and owner approval.')
+          request = urllib.request.Request(
+              'https://api.github.com/repos/kdibd1/fuel-tracker/actions/runs/' + run + '/approvals',
+              headers={'Authorization': 'Bearer ' + os.environ['GH_READ_TOKEN'], 'Accept': 'application/vnd.github+json'},
+          )
+          def approved(reviews):
+              return any(r.get('state') == 'approved'
+                  and r.get('user', {}).get('login') == 'kdibd1'
+                  and any(e.get('id') == 30979862570 and e.get('name') == 'fuel-db-access-check'
+                          for e in r.get('environments', []))
+                  for r in reviews if isinstance(r, dict))
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(request, timeout=8) as reply:
+                      reviews = json.loads(reply.read(65536))
+                  if isinstance(reviews, list) and approved(reviews):
+                      print('Verified repository owner approval for this exact run.')
+                      break
+              except (OSError, ValueError):
+                  pass
+              if attempt < 2:
+                  time.sleep(2)
+          else:
+              raise SystemExit('No verified owner approval. No database request sent.')
+          PYTHON
+      - name: Apply the reviewed transaction to Fuel Tracker only
+        env:
+          TOKEN: ${{ secrets.FUEL_SUPABASE_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, hashlib, os, urllib.error, urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          token = os.environ.get('TOKEN', '')
+          if not token.startswith('sbp_fc') or any(c.isspace() for c in token):
+              raise SystemExit('Missing or invalid scoped secret. No request sent.')
+          sql = "begin;\nset local lock_timeout = '5s';\ncreate function public.fuel_tracker_health_v1()\nreturns boolean\nlanguage sql\nstable\nsecurity invoker\nset search_path = ''\nas $$ select true $$;\nrevoke all on function public.fuel_tracker_health_v1() from public, anon, authenticated;\ngrant execute on function public.fuel_tracker_health_v1() to anon;\nnotify pgrst, 'reload schema';\ncommit;\nselect true as fuel_tracker_health_installed;\n"
+          if hashlib.sha256(sql.encode()).hexdigest() != '7fa45c0ee97d174fd3d6708627bc653ad71ca846494bfbce1f025da787712be1':
+              raise SystemExit('SQL checksum does not match. No request sent.')
+          req = urllib.request.Request(
+              'https://api.supabase.com/v1/projects/orsppvmafrqqqpxfvwsu/database/query',
+              data=json.dumps({'query': sql, 'read_only': False}).encode(),
+              headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+              method='POST',
+          )
+          try:
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=40) as response:
+                  result = json.loads(response.read(8192))
+          except urllib.error.HTTPError as err:
+              raise SystemExit(f'Supabase returned HTTP {err.code}. Verify live access before any retry.') from None
+          except (OSError, ValueError):
+              raise SystemExit('The outcome is uncertain. Verify live access before any retry.') from None
+          if result != [{'fuel_tracker_health_installed': True}]:
+              raise SystemExit('Unexpected response. Verify live access before any retry.')
+          print('Fuel Tracker read-only health endpoint installed.')
+          PYTHON
