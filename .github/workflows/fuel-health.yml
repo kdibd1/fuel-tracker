@@ -1,0 +1,25 @@
+name: Fuel Tracker database health
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/fuel-health.yml, tooling/fuel_health.py]
+  schedule:
+    - cron: '31 2,10,18 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: fuel-health
+  cancel-in-progress: true
+jobs:
+  check:
+    # No privileged credentials or deployment environment for this routine read-only check.
+    if: github.repository == 'kdibd1/fuel-tracker' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check database API availability
+        run: python3 tooling/fuel_health.py
