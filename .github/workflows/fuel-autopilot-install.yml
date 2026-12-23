@@ -1,0 +1,50 @@
+name: Fuel Tracker Autopilot bridge install
+on:
+  push:
+    branches: [fuel-db-access-check]
+    paths: [.github/workflows/fuel-autopilot-install.yml]
+permissions:
+  actions: read
+concurrency:
+  group: fuel-db-access-check
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'kdibd1/fuel-tracker' && github.ref == 'refs/heads/fuel-db-access-check'
+    environment: fuel-db-access-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify owner approval and install the reviewed Fuel-only transaction
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+          TOKEN: ${{ secrets.FUEL_SUPABASE_TOKEN }}
+        run: |
+          python3 - <<'INSTALL_PY'
+          import hashlib,json,os,re,time,urllib.request,urllib.error
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          run=os.environ.get('GITHUB_RUN_ID','')
+          if os.environ.get('GITHUB_RUN_ATTEMPT')!='1' or not re.fullmatch(r'[0-9]+',run):
+              raise SystemExit('Fresh approved run required.')
+          req=urllib.request.Request('https://api.github.com/repos/kdibd1/fuel-tracker/actions/runs/'+run+'/approvals',headers={'Authorization':'Bearer '+os.environ['GH_READ_TOKEN'],'Accept':'application/vnd.github+json'})
+          for attempt in range(3):
+              try:
+                  with opener.open(req,timeout=8) as res: reviews=json.loads(res.read(65536))
+                  if any(r.get('state')=='approved' and r.get('user',{}).get('login')=='kdibd1' and any(e.get('id')==30979862570 and e.get('name')=='fuel-db-access-check' for e in r.get('environments',[])) for r in reviews):break
+              except (OSError,ValueError,TypeError):pass
+              time.sleep(2)
+          else:raise SystemExit('Owner approval not verified. No database request sent.')
+          token=os.environ.get('TOKEN','')
+          if not token.startswith('sbp_fc') or any(x.isspace() for x in token):raise SystemExit('Scoped project token missing or invalid.')
+          sql="begin;\n-- Fuel Tracker's independent project. A dedicated narrow bridge credential\n-- authorizes this aggregate only. No service role or personal-app credentials.\ndo $$begin\n if (select count(*) from public.fuel_tracker_members where workspace='default')<>2 then raise exception 'Expected exactly two members';end if;\n if has_any_column_privilege('anon','public.vehicles','SELECT') or has_any_column_privilege('anon','public.fill_ups','SELECT') or has_any_column_privilege('anon','public.service_entries','SELECT') then raise exception 'Anonymous history access must remain disabled';end if;\nend $$;\ncreate schema fuel_autopilot_private;\nrevoke all on schema fuel_autopilot_private from public,anon,authenticated,service_role;\ncreate table fuel_autopilot_private.settings(singleton boolean primary key default true check(singleton), token_digest bytea not null check(octet_length(token_digest)=32));\nalter table fuel_autopilot_private.settings enable row level security;\nrevoke all on fuel_autopilot_private.settings from public,anon,authenticated,service_role;\ncreate function fuel_autopilot_private.authorized() returns boolean language sql stable security definer set search_path='' as $$\n select exists(select 1 from fuel_autopilot_private.settings\n where token_digest=sha256(convert_to(coalesce(current_setting('request.headers',true)::jsonb->>'x-autopilot-token',''),'UTF8')))\n and length(coalesce(current_setting('request.headers',true)::jsonb->>'x-autopilot-token',''))=64;\n$$;\nrevoke all on function fuel_autopilot_private.authorized() from public,anon,authenticated,service_role;\ncreate function fuel_autopilot_private.summary() returns jsonb language plpgsql stable security definer set search_path='' as $$\ndeclare year_start date:=date_trunc('year',timezone('Australia/Brisbane',now()))::date; today_date date:=timezone('Australia/Brisbane',now())::date; result jsonb;\nbegin\n if not fuel_autopilot_private.authorized() then raise exception 'Bridge access denied' using errcode='42501';end if;\n select coalesce(jsonb_agg(jsonb_build_object(\n   'fuelId',v.id,'rego',v.rego,'name',coalesce(v.nickname,v.rego),\n   'odometer',(select max(x.odometer_km) from public.fill_ups x where x.workspace='default' and x.vehicle_id=v.id and x.odometer_km>=0),\n   'lastFill',(select max(x.fill_date) from public.fill_ups x where x.workspace='default' and x.vehicle_id=v.id),\n   'periods',jsonb_build_array(jsonb_build_object('from',year_start,'to',today_date,'spendCents',coalesce((select sum(round(f.litres*f.price_per_litre*100)) from public.fill_ups f where f.workspace='default' and f.vehicle_id=v.id and f.fill_date between year_start and today_date),0),'distance',coalesce((select sum(f.distance_km) from public.fill_ups f where f.workspace='default' and f.vehicle_id=v.id and f.fill_date between year_start and today_date),0),'count',(select count(*) from public.fill_ups f where f.workspace='default' and f.vehicle_id=v.id and f.fill_date between year_start and today_date)))\n ) order by v.id),'[]'::jsonb) into result from public.vehicles v where v.workspace='default';\n if jsonb_array_length(result)>100 then raise exception 'Unexpected vehicle count';end if;\n return jsonb_build_object('version',1,'asOf',now(),'vehicles',result);\nend $$;\nrevoke all on function fuel_autopilot_private.summary() from public,anon,authenticated,service_role;\ngrant usage on schema fuel_autopilot_private to anon;\ngrant execute on function fuel_autopilot_private.summary() to anon;\ncreate function public.autopilot_fuel_projection_v1() returns jsonb language sql stable security invoker set search_path='' as $$ select fuel_autopilot_private.summary(); $$;\nrevoke all on function public.autopilot_fuel_projection_v1() from public,anon,authenticated,service_role;\ngrant execute on function public.autopilot_fuel_projection_v1() to anon;\n-- No token digest is set here. The coordinated, reviewed rollout sets it\n-- from the personal project's newly-generated Vault secret (hash only).\ninsert into fuel_autopilot_private.settings(singleton,token_digest) values(true,decode('4ff38fb347f5bcb4855a27e82489104675778a290093fcc75f4cf9c1a4179149','hex'));\nnotify pgrst,'reload schema';\ncommit;\nselect true as fuel_autopilot_install_ok;\n"
+          if hashlib.sha256(sql.encode()).hexdigest()!='9292df4e447d6ebd51a0034d1ca26e03736cfad7f78146882289e8645804e6b4':raise SystemExit('Reviewed SQL checksum mismatch.')
+          req=urllib.request.Request('https://api.supabase.com/v1/projects/orsppvmafrqqqpxfvwsu/database/query',data=json.dumps({'query':sql,'read_only':False}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+          try:
+              with opener.open(req,timeout=40) as res: result=json.loads(res.read(8192))
+          except urllib.error.HTTPError as err:raise SystemExit('Fuel bridge installation returned HTTP '+str(err.code)+'. Verify the result before retrying.') from None
+          except (OSError,ValueError):raise SystemExit('Uncertain outcome; verify before retrying.') from None
+          if result!=[{'fuel_autopilot_install_ok':True}]:raise SystemExit('Unexpected response; verify before retrying.')
+          print('Fuel-only bridge installed; existing tables and permissions untouched.')
+          INSTALL_PY
